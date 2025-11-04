@@ -1,0 +1,199 @@
+name: Enhanced RDP/VNC Access
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: 'Choose OS for remote access'
+        required: true
+        default: 'windows'
+        type: choice
+        options:
+          - windows
+          - ubuntu
+
+jobs:
+  secure-remote-access:
+    runs-on: ${{ github.event.inputs.os == 'ubuntu' && 'ubuntu-latest' || 'windows-latest' }}
+    timeout-minutes: 3600  # 1 hour, but can be increased if needed
+
+    steps:
+      - name: Configure Remote Desktop Settings
+        if: github.event.inputs.os == 'windows'
+        run: |
+          # Enable RDP and disable NLA for easier access
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
+
+          # Clean up existing firewall rule
+          netsh advfirewall firewall delete rule name="RemoteAccess-Tailscale" 2>$null
+          
+          # Allow inbound TCP 3389
+          netsh advfirewall firewall add rule name="RemoteAccess-Tailscale" dir=in action=allow protocol=TCP localport=3389
+
+          # Restart RDP service
+          Restart-Service -Name TermService -Force
+          
+          # Enable SSH for bonus access (OpenSSH)
+          Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0 -ErrorAction SilentlyContinue
+          Set-Service -Name sshd -StartupType Automatic
+          Start-Service sshd
+          New-ItemProperty -Path "HKLM:\SOFTWARE\OpenSSH" -Name DefaultShell -Value "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -PropertyType String -Force
+          
+          # Firewall for SSH
+          netsh advfirewall firewall add rule name="SSH-Tailscale" dir=in action=allow protocol=TCP localport=22
+
+      - name: Configure XRDP for Ubuntu
+        if: github.event.inputs.os == 'ubuntu'
+        run: |
+          # Update and install XRDP
+          sudo apt-get update -y
+          sudo apt-get install -y xrdp ubuntu-desktop xfce4 xfce4-goodies
+          
+          # Add user to ssl-cert group for XRDP
+          sudo adduser xrdp ssl-cert
+          
+          # Start and enable XRDP
+          sudo systemctl start xrdp
+          sudo systemctl enable xrdp
+          
+          # Firewall: Allow 3389 (UFW)
+          sudo ufw allow 3389/tcp
+          sudo ufw --force enable
+          
+          # Bonus: Install OpenSSH server
+          sudo apt-get install -y openssh-server
+          sudo systemctl start ssh
+          sudo systemctl enable ssh
+
+      - name: Create Secure User Account
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $env:RUNNER_OS -eq 'Windows') {
+            # Windows: Generate strong password
+            Add-Type -AssemblyName System.Security
+            $charSet = @{
+                Upper   = [char[]](65..90)
+                Lower   = [char[]](97..122)
+                Number  = [char[]](48..57)
+                Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+            }
+            $rawPassword = @()
+            $rawPassword += $charSet.Upper | Get-Random -Count 6
+            $rawPassword += $charSet.Lower | Get-Random -Count 6
+            $rawPassword += $charSet.Number | Get-Random -Count 4
+            $rawPassword += $charSet.Special | Get-Random -Count 4
+            $password = -join ($rawPassword | Sort-Object { Get-Random })
+            $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+            New-LocalUser -Name "remote" -Password $securePass -AccountNeverExpires -PasswordNeverExpires
+            Add-LocalGroupMember -Group "Administrators" -Member "remote"
+            Add-LocalGroupMember -Group "Remote Desktop Users" -Member "remote"
+            
+            echo "ACCESS_CREDS=Username: remote | Password: $password | Protocol: RDP | Port: 3389" >> $env:GITHUB_ENV
+          } else {
+            # Ubuntu: Create user with random password
+            openssl rand -base64 32 | tr -d "=+/" > /tmp/passwd
+            PASSWD=$(cat /tmp/passwd)
+            sudo useradd -m -s /bin/bash remote
+            echo "remote:$PASSWD" | sudo chpasswd
+            sudo usermod -aG sudo,adm remote
+            sudo mkdir -p /home/remote/.xrdp
+            sudo chown remote:remote /home/remote/.xrdp
+            
+            echo "ACCESS_CREDS=Username: remote | Password: $PASSWD | Protocol: RDP (XRDP) | Port: 3389" >> $GITHUB_ENV
+            rm /tmp/passwd
+          }
+
+      - name: Install Essential Dev Tools (Windows)
+        if: github.event.inputs.os == 'windows'
+        run: |
+          # Install Chocolatey
+          Set-ExecutionPolicy Bypass -Scope Process -Force
+          [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072
+          iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+          
+          # Install popular tools
+          choco install -y git nodejs python vscode docker-desktop 7zip
+          choco upgrade -y chocolatey  # Ensure up-to-date
+
+      - name: Install Essential Dev Tools (Ubuntu)
+        if: github.event.inputs.os == 'ubuntu'
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y git curl wget vim htop tree docker.io nodejs npm python3 python3-pip code  # VSCode via apt repo if added
+          sudo usermod -aG docker remote
+
+      - name: Install Latest Tailscale
+        run: |
+          $tsVersion = "1.90.6"  # Latest stable as of Nov 2025
+          if ($env:RUNNER_OS -eq 'Windows') {
+            $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-$tsVersion-amd64.msi"
+            $installerPath = "$env:TEMP\tailscale.msi"
+            Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+            Start-Process msiexec.exe -ArgumentList "/i `"$installerPath`" /quiet /norestart" -Wait
+            Remove-Item $installerPath -Force
+          } else {
+            # Ubuntu
+            curl -fsSL https://tailscale.com/install.sh | sh
+            sudo tailscale up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-linux-$GITHUB_RUN_ID
+          }
+
+      - name: Establish Tailscale Connection (Windows)
+        if: github.event.inputs.os == 'windows'
+        run: |
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-win-$GITHUB_RUN_ID
+          
+          # Wait for IP
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 20) {  # More retries
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 3
+              $retries++
+          }
+          if (-not $tsIP) { Write-Error "No Tailscale IP"; exit 1 }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify Accessibility
+        run: |
+          $ip = if ($env:RUNNER_OS -eq 'Windows') { $env:TAILSCALE_IP } else { $(tailscale ip -4) }
+          echo "Tailscale IP: $ip"
+          
+          # Test port 3389
+          if ($env:RUNNER_OS -eq 'Windows') {
+            $test = Test-NetConnection -ComputerName $ip -Port 3389
+            if (-not $test.TcpTestSucceeded) { Write-Error "Port test failed"; exit 1 }
+          } else {
+            nc -zv localhost 3389 || { echo "Port test failed"; exit 1; }
+          }
+          # Bonus: Test SSH port 22
+          if ($env:RUNNER_OS -eq 'Windows') {
+            $sshTest = Test-NetConnection -ComputerName $ip -Port 22
+            echo "SSH ready: $($sshTest.TcpTestSucceeded)"
+          } else {
+            nc -zv localhost 22 || echo "SSH test failed"
+          }
+
+      - name: Display Access Info and Maintain
+        run: |
+          $ip = if ($env:RUNNER_OS -eq 'Windows') { $env:TAILSCALE_IP } else { $(tailscale ip -4) }
+          $creds = if ($env:RUNNER_OS -eq 'Windows') { $env:ACCESS_CREDS } else { $ACCESS_CREDS }
+          $osType = if ($env:RUNNER_OS -eq 'Windows') { "Windows (RDP)" } else { "Ubuntu (XRDP)" }
+          
+          Write-Host "`n=== ENHANCED REMOTE ACCESS ==="
+          Write-Host "OS: $osType"
+          Write-Host "Tailscale IP: $ip"
+          Write-Host "$creds"
+          Write-Host "SSH: $ip (port 22) - same creds"
+          Write-Host "Tips: Use RDP client for GUI; SSH for CLI. Tools pre-installed: Git, Node, Python, VSCode, etc."
+          Write-Host "===============================`n"
+          
+          # Heartbeat loop
+          while ($true) {
+              $timestamp = Get-Date
+              Write-Host "[$timestamp] Session active - Cancel workflow to stop"
+              Start-Sleep -Seconds 300
+          }
